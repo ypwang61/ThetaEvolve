@@ -197,7 +197,8 @@ def main(argv=None):
         from trace_summary import summarize
         events = merge_traces(trace_directory, output / "loop_trace.json")
         metadata["trace_events"] = len(events)
-        trace_summary = summarize(events, trace_directory, args.weights_gib, args.bandwidth_gb_per_s)
+        trace_summary = summarize(events, trace_directory, args.weights_gib, args.bandwidth_gb_per_s,
+                                  budget_seconds=args.budget_seconds)
         (output / "trace_summary.json").write_text(json.dumps(trace_summary, indent=2))
         with (output / "best_f1_curve.csv").open("w") as stream:
             stream.write("elapsed_seconds,best_f1,iteration\n")

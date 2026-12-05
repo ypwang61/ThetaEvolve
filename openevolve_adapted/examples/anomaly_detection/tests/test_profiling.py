@@ -126,6 +126,44 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(summary["gpu"]["mean_utilization_outside_llm_requests"], 0.0)
         self.assertEqual(summary["stages"]["llm_request"]["share_of_wall"], 0.5)
 
+    def test_summary_stops_at_the_deadline(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "single_gpu"))
+        from trace_summary import summarize
+        second = 1_000_000
+
+        def span(name, start, seconds, **fields):
+            return {"name": name, "ph": "X", "ts": start * second, "dur": seconds * second, "args": fields}
+
+        # The run clock starts at 100 s; with a 10 s budget the deadline is at 110 s.
+        events = [
+            span("iteration_result", 101, 0, iteration=0, outcome="initial", best_score=0.1, elapsed_seconds=1.0),
+            span("llm_request", 101, 4, completion_tokens=40),
+            span("candidate_evaluation", 105, 1),
+            span("iteration_result", 106, 0, iteration=1, outcome="graded", best_score=0.2, valid=True,
+                 elapsed_seconds=6.0),
+            span("llm_request", 106, 3, completion_tokens=30),   # reply in time,
+            span("candidate_evaluation", 109, 2),                # still grading at the deadline
+            span("llm_request", 111, 4, completion_tokens=40),   # started after the deadline
+            span("candidate_evaluation", 115, 1),
+        ]
+        whole = summarize(events)
+        self.assertEqual((whole["programs"]["llm_requests"], whole["loop"]["candidates_evaluated"]), (3, 3))
+        self.assertNotIn("window", whole)
+        cut = summarize(events, budget_seconds=10)
+        self.assertEqual(cut["traced_wall_seconds"], 9.0)
+        self.assertEqual(cut["window"]["spans_cut_short"], 1)
+        self.assertEqual(cut["programs"]["llm_requests"], 2)
+        self.assertEqual(cut["programs"]["graded"], 1)
+        self.assertEqual(cut["programs"]["replies_without_recorded_outcome"], 1)
+        self.assertEqual(cut["llm"]["completion_tokens"], 70)
+        self.assertEqual(cut["loop"]["candidates_evaluated"], 1)
+        # The grading cut short counts for its one second before the deadline only.
+        self.assertEqual(cut["stages"]["candidate_evaluation"]["total_seconds"], 2.0)
+        self.assertEqual(cut["stages"]["candidate_evaluation"]["count"], 1)
+        self.assertEqual(cut["final_best_f1"], 0.2)
+        # A run that ends before its budget is summarized whole.
+        self.assertEqual(summarize(events, budget_seconds=60), whole)
+
     def test_opt_out_makes_no_profiler_calls(self):
         with patch.dict(os.environ, {"HPML_VLLM_PROFILE": "0"}):
             with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:
