@@ -24,7 +24,10 @@ Frozen before the measured runs on 2026-11-21 UTC.
   this is not an unoptimized FP32/no-cache baseline.
 - Smoke/timeout checks are excluded from the three measured runs.
 - Only search features are staged to candidates. Labels are verifier inputs.
-  This runner is not a filesystem security sandbox. Held-out data is not used.
+  This runner is not a filesystem security sandbox. Held-out data is not used
+  by the search. After each seed's run ends, its best detector (chosen by
+  search F1 alone) is scored once on the held-out set; this is a guardrail and
+  is outside the budget (added 2026-12-05).
 - Before measured runs: enable the task instruction; propagate the seed to the
   database and worker RNGs; save the best accepted detector before blocking on
   worker cleanup at the deadline. Apply these fixes to all future comparisons.

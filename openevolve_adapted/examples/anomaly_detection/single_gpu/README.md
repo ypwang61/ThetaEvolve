@@ -93,12 +93,17 @@ python examples/anomaly_detection/single_gpu/run.py \
 
 A deadline gets the same 20-second cleanup allowance as Sonya's launcher, followed by process-group termination if needed. Timeout exit status is 124 even if cleanup exits normally. An iteration ceiling is only a safety limit. The team should keep the model/revision, prompts, data, target, budget, sampling settings and hardware fixed across comparisons, and use the same 2-3 seeds for each setup. Seeds reduce variation; they do not guarantee identical generated code. Use `--revision <model-commit>` in the server launcher to fix the model revision.
 
-The existing held-out scorer remains a separate final step for each completed trial's selected best program. From `openevolve_adapted/`:
+`run_baseline.sh` and `run_baseline_suite.sh` score each seed's best detector on the held-out set automatically, once, after that seed's run has ended and outside its budget. The archive is read from `HPML_HELDOUT_DATA` (default `<repository>/../time_series_data/kpi_heldout.npz`). Both scripts refuse to start if it is missing, unless `HPML_SKIP_HELDOUT=1`. The result is written to `seed_<N>/heldout.json` and appears as `heldout_f1` in `baseline_summary.json`; `heldout_evaluated` is true only when every seed was scored. The search never sees the archive or its score.
+
+To score a detector by hand, or a suite that finished without held-out scores, from `openevolve_adapted/`:
 
 ```bash
 python examples/anomaly_detection/score_heldout.py \
   --program outputs/reference_seed42/best/best_program.py \
-  --data /absolute/path/to/kpi_heldout.npz
+  --data /absolute/path/to/kpi_heldout.npz \
+  --output outputs/reference_seed42/heldout.json
+# Then rebuild the suite's cross-seed table:
+HPML_TARGET_F1=0.5 python examples/anomaly_detection/single_gpu/suite_summary.py outputs/<suite> 900 42 43 44
 ```
 
 ## What is on or off

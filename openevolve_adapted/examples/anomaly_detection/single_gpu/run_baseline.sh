@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Usage: bash run_baseline.sh <server_launch.json> [seed] [seconds] [output_directory]
-# The server (see run_baseline_suite.sh) must already be up. No held-out data is used.
+# The server (see run_baseline_suite.sh) must already be up.
+# After the run has ended, its best detector is scored once on the held-out set
+# (HPML_HELDOUT_DATA, default <repository>/../time_series_data/kpi_heldout.npz).
+# The search never sees that file or its score. HPML_SKIP_HELDOUT=1 skips the step.
 set -euo pipefail
 SCRIPT_PATH="$(realpath "$0")"
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
@@ -13,6 +16,10 @@ BUDGET="${3:-900}"
 OUTPUT="$PWD/outputs/baseline_$(date -u +%Y%m%dT%H%M%SZ)_seed$SEED"
 if [[ $# -ge 4 ]]; then OUTPUT="$(realpath -m "$4")"; fi
 if [[ -e "$OUTPUT/evolution" ]]; then echo "Refusing to overwrite $OUTPUT/evolution" >&2; exit 2; fi
+HELDOUT="${HPML_HELDOUT_DATA:-$PROJECT_ROOT/../time_series_data/kpi_heldout.npz}"
+if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && ! -f "$HELDOUT" ]]; then
+    echo "Held-out archive not found: $HELDOUT (set HPML_HELDOUT_DATA, or HPML_SKIP_HELDOUT=1 to run without it)" >&2; exit 2
+fi
 mkdir -p "$OUTPUT"
 cp "$SCRIPT_PATH" "$OUTPUT/run_baseline.sh"
 git rev-parse HEAD > "$OUTPUT/git_commit.txt"
@@ -42,6 +49,12 @@ PY
 RC=0
 python -u examples/anomaly_detection/single_gpu/run.py --mode benchmark --model "$MODEL" --seed "$SEED" --target-f1 1.0 --budget-seconds "$BUDGET" ${HPML_WEIGHTS_GIB:+--weights-gib "$HPML_WEIGHTS_GIB"} --output "$OUTPUT/evolution" > "$OUTPUT/evolution.log" 2>&1 || RC=$?
 printf '%s\n' "$RC" > "$OUTPUT/exit_code.txt"
+# Held-out guardrail: after the run, outside its budget, in a separate process with a time limit.
+if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && -f "$OUTPUT/evolution/best/best_program.py" ]]; then
+    timeout "${HPML_HELDOUT_TIMEOUT:-300}" python examples/anomaly_detection/score_heldout.py \
+        --program "$OUTPUT/evolution/best/best_program.py" --data "$HELDOUT" --output "$OUTPUT/heldout.json" \
+        > "$OUTPUT/heldout.log" 2>&1 || printf 'Held-out scoring failed; see %s\n' "$OUTPUT/heldout.log" >&2
+fi
 python - "$OUTPUT" <<'PY'
 import json, sys
 from pathlib import Path
@@ -51,7 +64,9 @@ best_path=p/'evolution/best/best_program_info.json'
 best=json.loads(best_path.read_text()) if best_path.exists() else None
 trace_path=p/'evolution/trace_summary.json'
 trace=json.loads(trace_path.read_text()) if trace_path.exists() else None
-summary={'experiment':'single_gpu_7b_baseline','run':meta,'best':best,'trace_summary':trace,'heldout_evaluated':False,'best_program_saved':(p/'evolution/best/best_program.py').is_file()}
+heldout_path=p/'heldout.json'
+heldout=json.loads(heldout_path.read_text()) if heldout_path.exists() else None
+summary={'experiment':'single_gpu_7b_baseline','run':meta,'best':best,'trace_summary':trace,'heldout_evaluated':heldout is not None,'heldout':heldout,'best_program_saved':(p/'evolution/best/best_program.py').is_file()}
 (p/'summary.json').write_text(json.dumps(summary,indent=2))
 print(json.dumps(summary,indent=2))
 if meta['exit_code'] not in (0,124) or best is None:

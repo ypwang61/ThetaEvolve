@@ -1,8 +1,11 @@
 """Score an evolved anomaly detector once against a labeled held-out archive."""
 
 import argparse
+import hashlib
 import importlib.util
+import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Tuple
 
@@ -90,6 +93,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", required=True, type=Path, help="Evolved program defining detect_anomalies")
     parser.add_argument("--data", required=True, type=Path, help="Labeled kpi_heldout.npz archive")
+    parser.add_argument("--output", type=Path, help="Also write the scores and file hashes as JSON")
     args = parser.parse_args(argv)
 
     if not args.program.is_file():
@@ -102,6 +106,15 @@ def main(argv=None) -> int:
         per_kpi_metrics, pooled_metrics = score_heldout_data(detector, args.data.resolve())
     except Exception as error:
         parser.exit(2, f"score_heldout.py: error: {error}\n")
+
+    if args.output:
+        sha256 = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        args.output.write_text(json.dumps({
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "data_sha256": sha256(args.data), "program_sha256": sha256(args.program),
+            "selection": "Best program selected solely by search F1 before held-out scoring",
+            "per_kpi": per_kpi_metrics, "pooled": pooled_metrics,
+        }, indent=2))
 
     print("Held-out per-KPI scores:")
     for kpi_id, metrics in per_kpi_metrics.items():
