@@ -164,6 +164,35 @@ class ProfilingTests(unittest.TestCase):
         # A run that ends before its budget is summarized whole.
         self.assertEqual(summarize(events, budget_seconds=60), whole)
 
+    def test_tokens_per_decode_step_counts_shared_decode_time_once(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "single_gpu"))
+        from trace_summary import summarize
+        second = 1_000_000
+
+        def page(tokens, decode_seconds, requests):
+            return ("vllm:time_per_output_token_seconds_sum %s\nvllm:time_per_output_token_seconds_count %s\n"
+                    "vllm:request_decode_time_seconds_sum %s\nvllm:request_decode_time_seconds_count %s\n"
+                    % (tokens * 0.05, tokens, decode_seconds, requests))
+
+        def per_step(starts):
+            # Four requests of 10 s, each 200 tokens at 50 ms a step, all of it decoding.
+            events = [{"name": "llm_request", "ph": "X", "ts": start * second, "dur": 10 * second,
+                       "args": {"completion_tokens": 200}} for start in starts]
+            with tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "vllm_metrics_start.txt").write_text(page(0, 0, 0))
+                (Path(directory) / "vllm_metrics_end.txt").write_text(page(800, 40, 4))
+                return summarize(events, trace_dir=directory, weights_gib=14.0)["hardware_limit"]
+
+        one_at_a_time = per_step([0, 10, 20, 30])
+        self.assertAlmostEqual(one_at_a_time["tokens_per_decode_step"], 1.0)
+        self.assertAlmostEqual(one_at_a_time["decode_tokens_per_s"], 20.0)
+        four_at_once = per_step([0, 0, 0, 0])
+        self.assertAlmostEqual(four_at_once["tokens_per_decode_step"], 4.0)
+        self.assertAlmostEqual(four_at_once["decode_tokens_per_s"], 80.0)
+        self.assertAlmostEqual(four_at_once["mean_concurrent_requests"], 4.0)
+        # Two pairs, each pair half overlapping: 30 s of clock time for 40 s of requests.
+        self.assertAlmostEqual(per_step([0, 5, 20, 25])["tokens_per_decode_step"], 4 / 3)
+
     def test_opt_out_makes_no_profiler_calls(self):
         with patch.dict(os.environ, {"HPML_VLLM_PROFILE": "0"}):
             with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:

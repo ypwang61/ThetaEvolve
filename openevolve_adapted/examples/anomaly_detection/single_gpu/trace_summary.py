@@ -134,6 +134,17 @@ def _percentile(values, fraction):
     return ordered[min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))]
 
 
+def _clock_seconds(spans):
+    """Seconds during which at least one of the spans was open; overlaps count once."""
+    total, open_until = 0.0, None
+    for low, high in sorted((event["ts"], event["ts"] + event["dur"]) for event in spans):
+        if open_until is None or low > open_until:
+            total, open_until = total + (high - low), high
+        elif high > open_until:
+            total, open_until = total + (high - open_until), high
+    return total / 1e6
+
+
 def _deadline(spans, budget_seconds):
     """Epoch microseconds at which the budget ran out, on the clock behind elapsed_seconds."""
     for event in spans:
@@ -294,6 +305,12 @@ def summarize(events, trace_dir=None, weights_gib=None, bandwidth_gb_per_s=300.0
             cutoff / 1e6 if cutoff else None, len(requests))
         step = (summary["serving_latency"].get("inter_token_latency") or {}).get("mean_seconds")
         decode = (summary["serving_latency"].get("decode_time") or {}).get("total_seconds")
+        # vLLM reports decode time per request, so requests decoded in the same steps each
+        # count those steps. Dividing by how many requests were open at once, taken from
+        # the request spans, leaves each second of decoding counted once.
+        clock_seconds = _clock_seconds(requests)
+        concurrency = request_seconds / clock_seconds if clock_seconds else None
+        decode_clock = decode / concurrency if decode and concurrency else None
         if weights_gib and step:
             weights_gb = weights_gib * 2**30 / 1e9
             ceiling = bandwidth_gb_per_s / weights_gb
@@ -303,10 +320,14 @@ def summarize(events, trace_dir=None, weights_gib=None, bandwidth_gb_per_s=300.0
                 "weight_bytes_moved_gb_per_s": weights_gb / step,
                 "fraction_of_memory_bandwidth": weights_gb / step / bandwidth_gb_per_s,
                 "single_sequence_ceiling_tokens_per_s": ceiling,
-                "tokens_per_decode_step": completion / (decode / step) if decode else None,
-                "decode_tokens_per_s": completion / decode if decode else None,
+                "mean_concurrent_requests": concurrency,
+                "decode_clock_seconds": decode_clock,
+                "tokens_per_decode_step": completion / (decode_clock / step) if decode_clock else None,
+                "decode_tokens_per_s": completion / decode_clock if decode_clock else None,
                 "note": "One decode step reads all weights once. Batching raises tokens per step; "
-                        "smaller weights shorten the step. KV-cache reads are not counted.",
+                        "smaller weights shorten the step. KV-cache reads are not counted. "
+                        "Decode time shared by concurrent requests is counted once, assuming "
+                        "decoding is the same share of every request.",
             }
 
     if gpu:
