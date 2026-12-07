@@ -133,6 +133,32 @@ The 8192-token context includes prompt **and** output. Leave room for the 4096 o
 
 Other possible experiments after identifying the bottleneck are CPU verifier data reuse, reducing repeated database snapshots, and avoiding excessive checkpoint/plotting work. Measure these first. Changing the model, token cap, population, prompts or acceptance logic also changes the search problem and should not be presented as a pure runtime optimization.
 
+## Dashboard (Weights & Biases)
+
+`upload_wandb.py` sends a finished suite to W&B, one W&B run per seed, grouped by configuration. It reads only files the run already wrote and runs after the run has ended, so it cannot affect timing.
+
+```bash
+# See exactly what would be sent; W&B is not contacted.
+python examples/anomaly_detection/single_gpu/upload_wandb.py outputs/<suite> --configuration baseline --dry-run
+# Upload (after `wandb login`).
+python examples/anomaly_detection/single_gpu/upload_wandb.py outputs/<suite> --configuration baseline --project <project> --entity <team>
+```
+
+Metric names say what each number is for: `summary/...` compares configurations (speed and quality), `diagnostic/...` shows where the time went inside a run, and `progress/`, `requests/`, `gpu/`, `server/`, `timeline/` are series over elapsed seconds. The kernel-profile run is uploaded as its own run with job type `kernel_profile`.
+
+File paths, launch command lines, host and user names, the git remote and source code are not sent. The evolved detector is sent only with `--include-best-program`. Run ids are fixed per suite and seed, so delete a run in W&B before uploading it again.
+
+**Status on 2026-12-07: not finished.** The script has been run only with `--dry-run` and `--offline`. Nothing has been uploaded, and no W&B team or project exists yet. Left to do:
+
+1. Create the W&B team and project and run `wandb login`.
+2. Upload the current baseline (`outputs/baseline_suite_20261122_v2`, which is on the VM and in its zip, not in git).
+3. Build the panels. The agreed layout is 14 panels in four sections, with tokens/s, valid programs per hour and time to target together as the headline:
+   - Results: tokens/s; valid programs per hour; time to F1 0.50 (one dot per seed); search F1 and held-out F1 side by side; results table.
+   - How runs unfolded: best F1 over time; cumulative valid programs.
+   - Bottleneck: stage shares; queue / prefill / decode; tokens per decode step; share of the memory-bandwidth limit; GPU kernel types.
+   - Detail: time to first token and inter-token latency; GPU memory and power.
+4. Check whether W&B can draw stacked bars for the stage-share and queue / prefill / decode panels; this has not been tried.
+
 ## References
 
 - [vLLM 0.11.0 GPU installation](https://docs.vllm.ai/en/v0.11.0/getting_started/installation/gpu.html)

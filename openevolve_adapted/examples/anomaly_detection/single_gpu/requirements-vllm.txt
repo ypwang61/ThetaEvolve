@@ -3,3 +3,5 @@
 vllm==0.11.0
 transformers==4.57.1
 openai==2.6.1
+# Only for upload_wandb.py, which runs after a run has ended.
+wandb==0.31.3
