@@ -133,6 +133,25 @@ The 8192-token context includes prompt **and** output. Leave room for the 4096 o
 
 Other possible experiments after identifying the bottleneck are CPU verifier data reuse, reducing repeated database snapshots, and avoiding excessive checkpoint/plotting work. Measure these first. Changing the model, token cap, population, prompts or acceptance logic also changes the search problem and should not be presented as a pure runtime optimization.
 
+## Batch sweep: choosing the batch size
+
+`batch_sweep.py` replays the prompts saved by a finished suite against a running server at several batch sizes. It does not run the search. A batch size is a number of stand-in workers; each sends a request, waits for the reply, pauses for the median grading time (1.3 s) and sends the next.
+
+```bash
+# No server needed: how many requests fit in the KV cache, and the sizes a sweep would test.
+python examples/anomaly_detection/single_gpu/batch_sweep.py outputs/baseline_suite_20261122_v2 --estimate-only
+
+# Terminal 1: the baseline server with the batch limit raised above every size to be tested.
+python examples/anomaly_detection/single_gpu/serve.py --gpu 0 \
+  --model Qwen/Qwen2.5-Coder-7B-Instruct --revision c03e6d358207e414f1eca0bb1891e29f1db0e242 --max-num-seqs 64
+# Terminal 2: about 4 minutes per size (60 s warm-up, 180 s measured).
+python examples/anomaly_detection/single_gpu/batch_sweep.py outputs/baseline_suite_20261122_v2
+```
+
+For each size it reports programs per second, output tokens per second, output tokens per pass through the model, request time, peak KV cache use and CPU use, and writes them to `outputs/batch_sweep_<UTC time>.json`. A trial is stopped at once, and larger sizes are skipped, when vLLM evicts a request or requests stay queued for 15 s. The suggested size is the smallest clean one within 10% of the fastest (`--close-enough 0.90`; the team has not agreed that figure).
+
+The sweep measures serving only. With more workers each prompt is built from an older copy of the program database, and every request takes longer, so confirm the suggested size with full runs of the loop and compare time to target. The grading pause is a sleep, so the CPU load of real grading is not reproduced. Repeat the sweep after any change that frees GPU memory (8-bit weights, 8-bit KV cache).
+
 ## Dashboard (Weights & Biases)
 
 `upload_wandb.py` sends a finished suite to W&B, one W&B run per seed, grouped by configuration. It reads only files the run already wrote and runs after the run has ended, so it cannot affect timing.

@@ -7,6 +7,10 @@
 # HPML_TARGET_F1 (search F1 whose first crossing is reported as time to target),
 # HPML_HELDOUT_DATA (labeled held-out archive; each seed's best detector is scored on it
 # after that seed's run ends), HPML_SKIP_HELDOUT=1 to run without held-out scoring.
+# Batching: HPML_WORKERS (loop workers = requests in flight, default 1) and
+# HPML_MAX_NUM_SEQS (server batch limit, default 1; set it above the worker count).
+# The diagnostic profile traces the start of one request, so it does not show a
+# full batch; use HPML_SKIP_PROFILE=1 for batched suites.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -16,6 +20,8 @@ SEEDS="${HPML_SEEDS:-42 43 44}"
 export HPML_MODEL="${HPML_MODEL:-Qwen/Qwen2.5-Coder-7B-Instruct}"
 REVISION="${HPML_REVISION:-c03e6d358207e414f1eca0bb1891e29f1db0e242}"
 PORT=8000
+export HPML_WORKERS="${HPML_WORKERS:-1}"
+export HPML_MAX_NUM_SEQS="${HPML_MAX_NUM_SEQS:-1}"
 export HPML_HELDOUT_DATA="${HPML_HELDOUT_DATA:-$ROOT/../time_series_data/kpi_heldout.npz}"
 if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && ! -f "$HPML_HELDOUT_DATA" ]]; then
     # Checked before anything starts, so a suite cannot finish without its held-out scores by accident.
@@ -46,7 +52,7 @@ start_server() {
     fi
     local began; began="$(date +%s.%N)"
     setsid python "$SCRIPT_DIR/serve.py" --model "$HPML_MODEL" --revision "$REVISION" --gpu 0 --port "$PORT" \
-        --launch-record "$SUITE/$name.launch.json" "$@" > "$SUITE/$name.log" 2>&1 &
+        --max-num-seqs "$HPML_MAX_NUM_SEQS" --launch-record "$SUITE/$name.launch.json" "$@" > "$SUITE/$name.log" 2>&1 &
     SERVER_PID=$!
     until curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; do
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -87,7 +93,7 @@ if [[ "${HPML_SKIP_PROFILE:-0}" != "1" ]]; then
     start_server profile_server --profile-dir "$SUITE/diagnostic_profile/gpu_kernel_trace"
     cd "$ROOT/openevolve_adapted"
     python -u examples/anomaly_detection/single_gpu/run.py --mode profile --model "$HPML_MODEL" \
-        --seed "${SEEDS%% *}" --iterations 3 --budget-seconds 600 --target-f1 1.0 \
+        --seed "${SEEDS%% *}" --workers "$HPML_WORKERS" --iterations 3 --budget-seconds 600 --target-f1 1.0 \
         --output "$SUITE/diagnostic_profile/evolution" > "$SUITE/diagnostic_profile/run.log" 2>&1 \
         || printf 'Diagnostic profile failed; see %s\n' "$SUITE/diagnostic_profile/run.log"
     python examples/anomaly_detection/single_gpu/analyze_kernel_trace.py "$SUITE/diagnostic_profile/gpu_kernel_trace" \

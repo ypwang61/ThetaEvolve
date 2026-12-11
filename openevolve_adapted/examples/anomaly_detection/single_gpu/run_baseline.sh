@@ -4,6 +4,9 @@
 # After the run has ended, its best detector is scored once on the held-out set
 # (HPML_HELDOUT_DATA, default <repository>/../time_series_data/kpi_heldout.npz).
 # The search never sees that file or its score. HPML_SKIP_HELDOUT=1 skips the step.
+# Batching: HPML_WORKERS (loop workers = requests in flight, baseline 1) and
+# HPML_MAX_NUM_SEQS (the limit the server must have been started with, baseline 1).
+# HPML_EXPERIMENT names the configuration in summary.json.
 set -euo pipefail
 SCRIPT_PATH="$(realpath "$0")"
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
@@ -13,6 +16,9 @@ MODEL="${HPML_MODEL:-Qwen/Qwen2.5-Coder-7B-Instruct}"
 LAUNCH_RECORD="$(realpath "$1")"
 SEED="${2:-42}"
 BUDGET="${3:-900}"
+WORKERS="${HPML_WORKERS:-1}"
+MAX_NUM_SEQS="${HPML_MAX_NUM_SEQS:-1}"
+EXPERIMENT="${HPML_EXPERIMENT:-single_gpu_7b_baseline}"
 OUTPUT="$PWD/outputs/baseline_$(date -u +%Y%m%dT%H%M%SZ)_seed$SEED"
 if [[ $# -ge 4 ]]; then OUTPUT="$(realpath -m "$4")"; fi
 if [[ -e "$OUTPUT/evolution" ]]; then echo "Refusing to overwrite $OUTPUT/evolution" >&2; exit 2; fi
@@ -27,19 +33,19 @@ git branch --show-current > "$OUTPUT/git_branch.txt"
 git diff --binary HEAD > "$OUTPUT/code_changes.patch"
 cp "$LAUNCH_RECORD" "$OUTPUT/server_launch.json"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > "$OUTPUT/gpu.csv"
-python - "$OUTPUT" "$MODEL" <<'PY'
+python - "$OUTPUT" "$MODEL" "$MAX_NUM_SEQS" <<'PY'
 import importlib.metadata as m, json, os, sys
 from pathlib import Path
-p=Path(sys.argv[1]); model=sys.argv[2]
+p=Path(sys.argv[1]); model=sys.argv[2]; max_num_seqs=sys.argv[3]
 versions={name:m.version(name) for name in ('vllm','torch','transformers','openai','numpy','scipy','PyYAML')}
 (p/'software_versions.json').write_text(json.dumps(versions,indent=2))
 mem=dict(line.split(':',1) for line in open('/proc/meminfo'))
 (p/'host.json').write_text(json.dumps({'cpu_count':os.cpu_count(),'mem_total':mem['MemTotal'].strip()},indent=2))
 launch=json.loads((p/'server_launch.json').read_text())
 cmd=launch['command']
-# Baseline definition: one sequence, no prefix cache, eager, no kernel profiler.
+# Baseline definition: one sequence (unless batching was asked for), no prefix cache, eager, no kernel profiler.
 assert cmd[cmd.index('--model')+1]==model
-assert cmd[cmd.index('--max-num-seqs')+1]=='1'
+assert cmd[cmd.index('--max-num-seqs')+1]==max_num_seqs
 assert '--no-enable-prefix-caching' in cmd and '--enforce-eager' in cmd
 assert not launch['profiler_enabled'] and 'VLLM_TORCH_PROFILER_DIR' not in launch['environment']
 import yaml
@@ -47,7 +53,7 @@ config=yaml.safe_load(Path('examples/anomaly_detection/configs/config_anomaly_de
 assert config['prompt']['use_system_message_sampling'] is True
 PY
 RC=0
-python -u examples/anomaly_detection/single_gpu/run.py --mode benchmark --model "$MODEL" --seed "$SEED" --target-f1 1.0 --budget-seconds "$BUDGET" ${HPML_WEIGHTS_GIB:+--weights-gib "$HPML_WEIGHTS_GIB"} --output "$OUTPUT/evolution" > "$OUTPUT/evolution.log" 2>&1 || RC=$?
+python -u examples/anomaly_detection/single_gpu/run.py --mode benchmark --model "$MODEL" --seed "$SEED" --workers "$WORKERS" --target-f1 1.0 --budget-seconds "$BUDGET" ${HPML_WEIGHTS_GIB:+--weights-gib "$HPML_WEIGHTS_GIB"} --output "$OUTPUT/evolution" > "$OUTPUT/evolution.log" 2>&1 || RC=$?
 printf '%s\n' "$RC" > "$OUTPUT/exit_code.txt"
 # Held-out guardrail: after the run, outside its budget, in a separate process with a time limit.
 if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && -f "$OUTPUT/evolution/best/best_program.py" ]]; then
@@ -55,7 +61,7 @@ if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && -f "$OUTPUT/evolution/best/best_progra
         --program "$OUTPUT/evolution/best/best_program.py" --data "$HELDOUT" --output "$OUTPUT/heldout.json" \
         > "$OUTPUT/heldout.log" 2>&1 || printf 'Held-out scoring failed; see %s\n' "$OUTPUT/heldout.log" >&2
 fi
-python - "$OUTPUT" <<'PY'
+python - "$OUTPUT" "$EXPERIMENT" <<'PY'
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])
@@ -66,7 +72,7 @@ trace_path=p/'evolution/trace_summary.json'
 trace=json.loads(trace_path.read_text()) if trace_path.exists() else None
 heldout_path=p/'heldout.json'
 heldout=json.loads(heldout_path.read_text()) if heldout_path.exists() else None
-summary={'experiment':'single_gpu_7b_baseline','run':meta,'best':best,'trace_summary':trace,'heldout_evaluated':heldout is not None,'heldout':heldout,'best_program_saved':(p/'evolution/best/best_program.py').is_file()}
+summary={'experiment':sys.argv[2],'run':meta,'best':best,'trace_summary':trace,'heldout_evaluated':heldout is not None,'heldout':heldout,'best_program_saved':(p/'evolution/best/best_program.py').is_file()}
 (p/'summary.json').write_text(json.dumps(summary,indent=2))
 print(json.dumps(summary,indent=2))
 if meta['exit_code'] not in (0,124) or best is None:
