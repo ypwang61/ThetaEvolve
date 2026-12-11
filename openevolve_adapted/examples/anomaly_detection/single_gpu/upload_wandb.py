@@ -266,7 +266,8 @@ def build_kernel_profile(suite_dir, configuration, suite_name):
         "name": f"{configuration}-kernel-profile", "group": configuration, "job_type": "kernel_profile",
         "id": re.sub(r"[^A-Za-z0-9_-]", "-", f"{suite_name}-kernel-profile"),
         "config": {"configuration": configuration, "suite": suite_name,
-                   "note": "Profiler on; one request, not timed. Do not compare its speed with timed runs.",
+                   "note": "Profiler on, not timed. Do not compare its speed with timed runs.",
+                   "recording": kernel.get("recording"),
                    "top_kernels": [{"kernel": k.get("name"), "share_of_kernel_time": k.get("share")}
                                    for k in kernel.get("top_kernels") or []]},
         "summary": {key: value for key, value in summary.items() if value is not None}, "history": [],

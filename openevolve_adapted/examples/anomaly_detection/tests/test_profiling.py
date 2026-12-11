@@ -104,6 +104,36 @@ class ProfilingTests(unittest.TestCase):
                 status = json.loads((Path(directory) / "gpu_profile_status.json").read_text())
                 self.assertEqual((status["status"], status["stop_reason"]), ("complete", "window_elapsed"))
 
+    def test_full_batch_profile_waits_until_every_request_is_decoding(self):
+        import threading
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "single_gpu"))
+        from run import profile_full_batch, requests_decoding
+
+        def page(first_tokens, finished):
+            return (f'vllm:time_to_first_token_seconds_count{{engine="0"}} {first_tokens}.0\n'
+                    f'vllm:request_success_total{{finished_reason="stop"}} {finished}.0\n'
+                    f'vllm:request_success_total{{finished_reason="length"}} 1.0\n'
+                    'vllm:num_requests_running{engine="0"} 4.0\n')
+
+        self.assertEqual(requests_decoding(page(6, 2)), 3)
+        # Warm-up finished, then 2 of 4 decoding, then all 4, and still 4 at the end of the window.
+        pages = iter([page(1, 0), page(3, 0), page(5, 0), page(6, 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            status_path = Path(directory) / "traces/gpu_profile_status.json"
+            with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:
+                profile_full_batch("http://localhost:8000/v1", 4, 0.01, status_path, threading.Event(),
+                                   read_metrics=lambda: next(pages))
+            self.assertEqual([call.args[1] for call in endpoint.call_args_list], ["start_profile", "stop_profile"])
+            status = json.loads(status_path.read_text())
+            self.assertEqual((status["status"], status["requests_decoding_at_start"], status["requests_decoding_at_stop"]),
+                             ("complete", 4, 4))
+            # A batch that never fills is reported, and the profiler is never started.
+            with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:
+                profile_full_batch("http://localhost:8000/v1", 4, 0.01, status_path, threading.Event(),
+                                   wait_seconds=0.0, read_metrics=lambda: page(3, 0))
+            endpoint.assert_not_called()
+            self.assertEqual(json.loads(status_path.read_text())["status"], "error")
+
     def test_counters_merge_with_spans_and_summarize_gpu_use(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "single_gpu"))
         from gpu_monitor import parse_metrics

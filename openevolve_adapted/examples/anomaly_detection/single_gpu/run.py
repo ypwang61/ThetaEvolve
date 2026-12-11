@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -74,6 +76,59 @@ def wait_for_run(command, environment, budget_seconds):
     return (124 if reason == "wall_timeout" else 130), reason
 
 
+DECODING_LINE = re.compile(r"^vllm:(time_to_first_token_seconds_count|request_success_total)(?:\{[^}]*\})?\s+([-+eE.\d]+)$", re.M)
+
+
+def requests_decoding(metrics_text):
+    """Requests that have produced a first token and not finished, from vLLM's /metrics text."""
+    totals = {"time_to_first_token_seconds_count": 0.0, "request_success_total": 0.0}
+    for name, value in DECODING_LINE.findall(metrics_text):
+        totals[name] += float(value)
+    return int(totals["time_to_first_token_seconds_count"] - totals["request_success_total"])
+
+
+def profile_full_batch(api_base, workers, seconds, status_path, stop_event, wait_seconds=300.0, read_metrics=None):
+    """Record CUDA kernels for `seconds` once `workers` requests are decoding together.
+
+    The client-side trigger starts at the first request, which for a batch is
+    mostly prefill. This one waits for the whole batch to be past its first
+    token, and records how many requests were decoding at each end of the window.
+    """
+    from openevolve.utils.trace_utils import _profile_endpoint
+    if read_metrics is None:
+        def read_metrics():
+            with urlopen(api_base[: -len("/v1")] + "/metrics", timeout=10) as response:
+                return response.read().decode()
+    status = {"status": "waiting_for_full_batch", "trigger": "full_batch_decoding", "api_base": api_base,
+              "workers": workers, "window_seconds": seconds, "started": False, "stopped": False}
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        deadline, decoding = time.monotonic() + wait_seconds, 0
+        while not stop_event.is_set():
+            decoding = requests_decoding(read_metrics())
+            if decoding >= workers:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Only {decoding} of {workers} requests were decoding together after {wait_seconds:.0f}s")
+            stop_event.wait(0.25)
+        else:
+            raise RuntimeError("Run ended before the full batch was decoding")
+        _profile_endpoint(api_base, "start_profile", "EMPTY")
+        status.update(status="recording", started=True, requests_decoding_at_start=decoding)
+        status_path.write_text(json.dumps(status))
+        try:
+            stop_event.wait(seconds)
+            status["requests_decoding_at_stop"] = requests_decoding(read_metrics())
+        finally:
+            _profile_endpoint(api_base, "stop_profile", "EMPTY")
+            status["stopped"] = True
+        status["full_batch_throughout"] = status["requests_decoding_at_stop"] >= workers
+        status["status"] = "complete" if status["full_batch_throughout"] else "batch_not_full_at_stop"
+    except Exception as error:
+        status.update(status="error", error=str(error))
+    status_path.write_text(json.dumps(status))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("smoke", "profile", "benchmark"), default="smoke")
@@ -92,18 +147,23 @@ def main(argv=None):
     parser.add_argument("--weights-gib", type=float, help="Model weight size from the server log, for the hardware-limit summary")
     parser.add_argument("--bandwidth-gb-per-s", type=float, default=300.0, help="GPU memory bandwidth (L4: 300)")
     parser.add_argument("--profile-seconds", type=float, default=5.0,
-                        help="Profile mode: stop the CUDA kernel profiler this long into the first LLM call (0 = whole call)")
+                        help="Profile mode: length of the CUDA kernel recording. One worker: from the start of the "
+                             "first LLM call (0 = whole call). Several: once all of them are decoding together")
     parser.add_argument("--print-command", action="store_true", help="Print only; no data, server or GPU needed")
     args = parser.parse_args(argv)
     args.api_base = args.api_base.rstrip("/")
     if args.target_f1 is None:
         args.target_f1 = 0.85 if args.mode == "benchmark" else 1.0
     if args.iterations is None:
-        args.iterations = 2147483647 if args.mode == "benchmark" else 2
+        # A profile of a batch needs every worker's request in flight at once.
+        args.iterations = 2147483647 if args.mode == "benchmark" else max(2, args.workers)
     if args.workers < 1 or args.max_tokens < 1:
         parser.error("--workers and --max-tokens must be positive")
     if args.budget_seconds < 1 or args.iterations < 1 or not 0 <= args.target_f1 <= 1:
         parser.error("Budget/iterations must be positive; target F1 must lie in [0, 1]")
+    full_batch_profile = args.mode == "profile" and args.workers > 1
+    if full_batch_profile and (args.profile_seconds <= 0 or args.iterations < args.workers):
+        parser.error("A batched profile needs --profile-seconds above 0 and --iterations of at least --workers")
     if args.mode == "profile":
         from urllib.parse import urlsplit
         base = urlsplit(args.api_base)
@@ -155,7 +215,7 @@ def main(argv=None):
     tracing = args.mode == "profile" or not args.no_trace
     if tracing:
         environment["HPML_TRACE_DIR"] = str(trace_directory)
-    if args.mode == "profile":
+    if args.mode == "profile" and not full_batch_profile:
         environment.update(HPML_VLLM_PROFILE="1", HPML_VLLM_PROFILE_SECONDS=str(args.profile_seconds))
     metadata = {
         "mode": args.mode, "seed": args.seed, "target_dev_f1": args.target_f1,
@@ -176,10 +236,19 @@ def main(argv=None):
         from gpu_monitor import Monitor
         monitor = Monitor(trace_directory, gpu=args.gpu,
                           metrics_url=args.api_base[: -len("/v1")] + "/metrics").start()
+    profiler, profiler_stop = None, threading.Event()
+    if full_batch_profile:
+        sys.path.insert(0, str(OPENEVOLVE_DIR))
+        profiler = threading.Thread(target=profile_full_batch, daemon=True, args=(
+            args.api_base, args.workers, args.profile_seconds, trace_directory / "gpu_profile_status.json", profiler_stop))
+        profiler.start()
     start = time.perf_counter()
     try:
         returncode, reason = wait_for_run(command, environment, args.budget_seconds)
     finally:
+        if profiler:
+            profiler_stop.set()
+            profiler.join(timeout=180)
         if monitor:
             monitor.stop()
     metadata.update(exit_code=returncode, stop_reason=reason,
@@ -212,7 +281,7 @@ def main(argv=None):
         status_path = trace_directory / "gpu_profile_status.json"
         status = json.loads(status_path.read_text()) if status_path.exists() else {}
         # A force-killed client thread cannot execute its finally block.
-        if (trace_directory / "gpu-profile.claim").exists() and not status.get("stopped"):
+        if status.get("started", (trace_directory / "gpu-profile.claim").exists()) and not status.get("stopped"):
             try:
                 _profile_endpoint(args.api_base, "stop_profile", "EMPTY")
             except Exception as error:

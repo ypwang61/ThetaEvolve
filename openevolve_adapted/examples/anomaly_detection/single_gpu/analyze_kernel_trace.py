@@ -61,10 +61,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--profile-status", type=Path, help="gpu_profile_status.json of the run, copied into the summary")
     args = parser.parse_args(argv)
     files = sorted(args.path.glob("*.pt.trace.json*")) if args.path.is_dir() else [args.path]
     # The engine-core process holds the CUDA events; the API process trace is tiny.
     summary = max((analyze(path) for path in files), key=lambda item: item.get("gpu_events", 0))
+    if args.profile_status and args.profile_status.exists():
+        # Says when the recording was taken and, for a batch, how many requests were decoding.
+        summary["recording"] = json.loads(args.profile_status.read_text())
     text = json.dumps(summary, indent=2)
     if args.output:
         args.output.write_text(text)

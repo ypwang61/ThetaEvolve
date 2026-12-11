@@ -101,3 +101,17 @@ In the first 2026-11-22 baseline no seed improved on the starting program
   later configuration (`HPML_TARGET_F1=0.50`). It was chosen from one pilot run
   of seed 42, which crossed it at 7:33 of 15:00. A seed that never reaches it
   is reported as a miss at the budget.
+
+## Revision 2026-12-11: every suite carries a kernel trace
+
+- Every reported suite includes `diagnostic_profile/`, whatever optimization it
+  tests. `HPML_SKIP_PROFILE=1` is for debugging only.
+- The diagnostic run uses the suite's own workers and server batch limit. With
+  one worker it records the first 5 s of one generation call, as before. With
+  several workers it waits until all of them have a request past its first
+  token, then records 5 s, so the trace shows the full batch decoding.
+  `kernel_summary.json` has a `recording` entry with the number of requests
+  decoding at the start and end of the window.
+- `HPML_PROFILE_ONLY=1 bash run_baseline_suite.sh <existing suite directory>`
+  adds the trace to a finished suite without re-running its seeds. The
+  2026-12-10 batch-34 suite got its trace this way on 2026-12-11.

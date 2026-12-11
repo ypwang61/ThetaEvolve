@@ -3,14 +3,17 @@
 # Starts the baseline vLLM server, runs the measured seeds, then one diagnostic
 # kernel-profile run against a profiler-enabled server (excluded from timing).
 # Environment: HPML_BUDGET (seconds per seed, default 900), HPML_SEEDS ("42 43 44"),
-# HPML_MODEL, HPML_REVISION, HPML_SKIP_PROFILE=1 to skip the diagnostic run,
+# HPML_MODEL, HPML_REVISION, HPML_SKIP_PROFILE=1 to skip the diagnostic run (debugging
+# only: every reported suite needs its kernel trace), HPML_PROFILE_ONLY=1 with an
+# existing suite directory to add the kernel trace to it without re-running the seeds,
 # HPML_TARGET_F1 (search F1 whose first crossing is reported as time to target),
 # HPML_HELDOUT_DATA (labeled held-out archive; each seed's best detector is scored on it
 # after that seed's run ends), HPML_SKIP_HELDOUT=1 to run without held-out scoring.
 # Batching: HPML_WORKERS (loop workers = requests in flight, default 1) and
 # HPML_MAX_NUM_SEQS (server batch limit, default 1; set it above the worker count).
-# The diagnostic profile traces the start of one request, so it does not show a
-# full batch; use HPML_SKIP_PROFILE=1 for batched suites.
+# The diagnostic profile uses the same workers and server limit. With one worker it
+# records the start of one request; with several it waits until all of them are
+# decoding together, so the trace shows the full batch.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -29,8 +32,17 @@ if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && ! -f "$HPML_HELDOUT_DATA" ]]; then
 fi
 SUITE="$ROOT/openevolve_adapted/outputs/baseline_suite_$(date -u +%Y%m%dT%H%M%SZ)"
 if [[ $# -gt 0 ]]; then SUITE="$(realpath -m "$1")"; fi
-mkdir "$SUITE"
-cp "$SCRIPT_DIR/BASELINE_PROTOCOL.md" "$SCRIPT_DIR/run_baseline_suite.sh" "$SUITE/"
+PROFILE_ONLY="${HPML_PROFILE_ONLY:-0}"
+if [[ "$PROFILE_ONLY" == "1" ]]; then
+    if [[ $# -eq 0 || ! -f "$SUITE/baseline_summary.json" ]]; then echo "HPML_PROFILE_ONLY=1 needs a finished suite directory" >&2; exit 2; fi
+    if [[ -e "$SUITE/diagnostic_profile" ]]; then echo "Refusing to overwrite $SUITE/diagnostic_profile" >&2; exit 2; fi
+    # The suite's own copy of this script is the one its timed runs used; keep it.
+    mkdir "$SUITE/diagnostic_profile"
+    cp "$SCRIPT_DIR/run_baseline_suite.sh" "$SUITE/diagnostic_profile/"
+else
+    mkdir "$SUITE"
+    cp "$SCRIPT_DIR/BASELINE_PROTOCOL.md" "$SCRIPT_DIR/run_baseline_suite.sh" "$SUITE/"
+fi
 printf 'running\n' > "$SUITE/status.txt"
 SERVER_PID=""
 
@@ -70,6 +82,7 @@ PY
     printf '%s Server %s ready\n' "$(date -u +%FT%TZ)" "$name"
 }
 
+if [[ "$PROFILE_ONLY" != "1" ]]; then
 start_server server
 # Weight size as loaded by vLLM, for the hardware-limit summary.
 export HPML_WEIGHTS_GIB="$(grep -oP 'Model loading took \K[0-9.]+(?= GiB)' "$SUITE/server.log" | head -n 1)"
@@ -86,17 +99,19 @@ curl -sf "http://127.0.0.1:$PORT/metrics" > "$SUITE/server_metrics_final.txt" ||
 stop_server
 
 HPML_TARGET_F1="${HPML_TARGET_F1:-}" python "$SCRIPT_DIR/suite_summary.py" "$SUITE" "$BUDGET" $SEEDS
+fi
 
 if [[ "${HPML_SKIP_PROFILE:-0}" != "1" ]]; then
-    # Diagnostic only: CUDA kernel trace of the start of one generation call.
+    # Diagnostic only: CUDA kernel trace of one request's start, or of the full batch decoding.
     printf '%s Starting diagnostic kernel profile\n' "$(date -u +%FT%TZ)"
     start_server profile_server --profile-dir "$SUITE/diagnostic_profile/gpu_kernel_trace"
     cd "$ROOT/openevolve_adapted"
     python -u examples/anomaly_detection/single_gpu/run.py --mode profile --model "$HPML_MODEL" \
-        --seed "${SEEDS%% *}" --workers "$HPML_WORKERS" --iterations 3 --budget-seconds 600 --target-f1 1.0 \
+        --seed "${SEEDS%% *}" --workers "$HPML_WORKERS" --iterations "$(( HPML_WORKERS > 3 ? HPML_WORKERS : 3 ))" --budget-seconds 600 --target-f1 1.0 \
         --output "$SUITE/diagnostic_profile/evolution" > "$SUITE/diagnostic_profile/run.log" 2>&1 \
         || printf 'Diagnostic profile failed; see %s\n' "$SUITE/diagnostic_profile/run.log"
     python examples/anomaly_detection/single_gpu/analyze_kernel_trace.py "$SUITE/diagnostic_profile/gpu_kernel_trace" \
+        --profile-status "$SUITE/diagnostic_profile/evolution/traces/gpu_profile_status.json" \
         --output "$SUITE/diagnostic_profile/kernel_summary.json" > /dev/null \
         || printf 'Kernel trace analysis failed\n'
     stop_server
