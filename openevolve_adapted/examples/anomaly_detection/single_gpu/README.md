@@ -1,5 +1,7 @@
 # Single GPU setup and traces
 
+For the FP8 and GPTQ/AWQ experiment runner, see [quantization/README.md](quantization/README.md).
+
 This uses the OpenAI-compatible evolution loop directly: one vLLM server generates edits on one NVIDIA GPU, and the existing Python evaluator scores them on the CPU. It does not launch the original SLIME/SGLang/Ray training stack.
 
 The starter model is `Qwen/Qwen2.5-Coder-1.5B-Instruct`. It is a small coding model for checking the setup, not a claim that it can reach the team's target F1. Use the same `--model` in both launchers if the team selects another model.

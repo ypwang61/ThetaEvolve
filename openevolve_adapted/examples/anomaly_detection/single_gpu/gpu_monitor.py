@@ -35,6 +35,7 @@ VLLM_METRICS = {
 VLLM_HISTOGRAMS = {
     "vllm:time_to_first_token_seconds": "ttft",
     "vllm:time_per_output_token_seconds": "inter_token",
+    "vllm:inter_token_latency_seconds": "inter_token",
     "vllm:e2e_request_latency_seconds": "e2e",
     "vllm:request_queue_time_seconds": "queue",
     "vllm:request_prefill_time_seconds": "prefill",

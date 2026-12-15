@@ -10,7 +10,10 @@
 set -euo pipefail
 SCRIPT_PATH="$(realpath "$0")"
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
-source "$PROJECT_ROOT/.venv-vllm/bin/activate"
+if [[ -z "${HPML_PYTHON:-}" ]]; then
+    source "$PROJECT_ROOT/.venv-vllm/bin/activate"
+fi
+PYTHON="${HPML_PYTHON:-python}"
 cd "$PROJECT_ROOT/openevolve_adapted"
 MODEL="${HPML_MODEL:-Qwen/Qwen2.5-Coder-7B-Instruct}"
 LAUNCH_RECORD="$(realpath "$1")"
@@ -33,7 +36,7 @@ git branch --show-current > "$OUTPUT/git_branch.txt"
 git diff --binary HEAD > "$OUTPUT/code_changes.patch"
 cp "$LAUNCH_RECORD" "$OUTPUT/server_launch.json"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > "$OUTPUT/gpu.csv"
-python - "$OUTPUT" "$MODEL" "$MAX_NUM_SEQS" <<'PY'
+"$PYTHON" - "$OUTPUT" "$MODEL" "$MAX_NUM_SEQS" <<'PY'
 import importlib.metadata as m, json, os, sys
 from pathlib import Path
 p=Path(sys.argv[1]); model=sys.argv[2]; max_num_seqs=sys.argv[3]
@@ -53,15 +56,17 @@ config=yaml.safe_load(Path('examples/anomaly_detection/configs/config_anomaly_de
 assert config['prompt']['use_system_message_sampling'] is True
 PY
 RC=0
-python -u examples/anomaly_detection/single_gpu/run.py --mode benchmark --model "$MODEL" --seed "$SEED" --workers "$WORKERS" --target-f1 1.0 --budget-seconds "$BUDGET" ${HPML_WEIGHTS_GIB:+--weights-gib "$HPML_WEIGHTS_GIB"} --output "$OUTPUT/evolution" > "$OUTPUT/evolution.log" 2>&1 || RC=$?
+STOP_RULE=(--target-f1 1.0)
+if [[ "${HPML_FIXED_BUDGET:-0}" == "1" ]]; then STOP_RULE=(--fixed-budget); fi
+"$PYTHON" -u examples/anomaly_detection/single_gpu/run.py --mode benchmark --model "$MODEL" --seed "$SEED" --workers "$WORKERS" "${STOP_RULE[@]}" --budget-seconds "$BUDGET" --api-base "http://127.0.0.1:${HPML_PORT:-8000}/v1" --gpu "${HPML_GPU:-0}" ${HPML_WEIGHTS_GIB:+--weights-gib "$HPML_WEIGHTS_GIB"} --output "$OUTPUT/evolution" > "$OUTPUT/evolution.log" 2>&1 || RC=$?
 printf '%s\n' "$RC" > "$OUTPUT/exit_code.txt"
 # Held-out guardrail: after the run, outside its budget, in a separate process with a time limit.
 if [[ "${HPML_SKIP_HELDOUT:-0}" != "1" && -f "$OUTPUT/evolution/best/best_program.py" ]]; then
-    timeout "${HPML_HELDOUT_TIMEOUT:-300}" python examples/anomaly_detection/score_heldout.py \
+    timeout "${HPML_HELDOUT_TIMEOUT:-300}" "$PYTHON" examples/anomaly_detection/score_heldout.py \
         --program "$OUTPUT/evolution/best/best_program.py" --data "$HELDOUT" --output "$OUTPUT/heldout.json" \
         > "$OUTPUT/heldout.log" 2>&1 || printf 'Held-out scoring failed; see %s\n' "$OUTPUT/heldout.log" >&2
 fi
-python - "$OUTPUT" "$EXPERIMENT" <<'PY'
+"$PYTHON" - "$OUTPUT" "$EXPERIMENT" <<'PY'
 import json, sys
 from pathlib import Path
 p=Path(sys.argv[1])

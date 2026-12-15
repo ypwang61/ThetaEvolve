@@ -52,7 +52,8 @@ def summarize_suite(suite, budget, seeds, target_f1=None):
     target = target_f1 if target_f1 is not None else statistics.median(scores)
     for row in rows:
         row["seconds_to_target_f1"] = next(
-            (c["elapsed_seconds"] for c in curves[row["seed"]] if c["best_f1"] >= target), None)
+            (c["elapsed_seconds"] for c in sorted(curves[row["seed"]], key=lambda c: c["elapsed_seconds"])
+             if c["elapsed_seconds"] <= row["budget_seconds"] and c["best_f1"] >= target), None)
     reached = [row["seconds_to_target_f1"] for row in rows if row["seconds_to_target_f1"] is not None]
     heldout_scores = [row["heldout_f1"] for row in rows if row["heldout_f1"] is not None]
     summary = {
@@ -63,7 +64,8 @@ def summarize_suite(suite, budget, seeds, target_f1=None):
         "median_seconds_to_target_counting_misses_as_budget": statistics.median(
             [row["seconds_to_target_f1"] if row["seconds_to_target_f1"] is not None else budget for row in rows]),
         "sample_std_search_f1": statistics.stdev(scores) if len(scores) > 1 else None,
-        "server_startup": json.loads((suite / "server.startup.json").read_text()),
+        "server_startup": (json.loads((suite / "server.startup.json").read_text())
+                           if (suite / "server.startup.json").is_file() else None),
         # True only when every seed's best detector was scored on the held-out set.
         "heldout_evaluated": len(heldout_scores) == len(rows),
         "mean_heldout_f1": statistics.mean(heldout_scores) if len(heldout_scores) == len(rows) else None,

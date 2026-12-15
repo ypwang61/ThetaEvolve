@@ -81,10 +81,15 @@ DECODING_LINE = re.compile(r"^vllm:(time_to_first_token_seconds_count|request_su
 
 def requests_decoding(metrics_text):
     """Requests that have produced a first token and not finished, from vLLM's /metrics text."""
+    first_tokens, finished = request_counters(metrics_text)
+    return first_tokens - finished
+
+
+def request_counters(metrics_text):
     totals = {"time_to_first_token_seconds_count": 0.0, "request_success_total": 0.0}
     for name, value in DECODING_LINE.findall(metrics_text):
         totals[name] += float(value)
-    return int(totals["time_to_first_token_seconds_count"] - totals["request_success_total"])
+    return int(totals["time_to_first_token_seconds_count"]), int(totals["request_success_total"])
 
 
 def profile_full_batch(api_base, workers, seconds, status_path, stop_event, wait_seconds=300.0, read_metrics=None):
@@ -105,7 +110,8 @@ def profile_full_batch(api_base, workers, seconds, status_path, stop_event, wait
     try:
         deadline, decoding = time.monotonic() + wait_seconds, 0
         while not stop_event.is_set():
-            decoding = requests_decoding(read_metrics())
+            first_tokens, completed = request_counters(read_metrics())
+            decoding = first_tokens - completed
             if decoding >= workers:
                 break
             if time.monotonic() > deadline:
@@ -117,12 +123,26 @@ def profile_full_batch(api_base, workers, seconds, status_path, stop_event, wait
         status.update(status="recording", started=True, requests_decoding_at_start=decoding)
         status_path.write_text(json.dumps(status))
         try:
-            stop_event.wait(seconds)
-            status["requests_decoding_at_stop"] = requests_decoding(read_metrics())
+            stop_at = time.monotonic() + seconds
+            samples = []
+            while True:
+                remaining = stop_at - time.monotonic()
+                interrupted = stop_event.wait(max(0, min(0.25, remaining)))
+                first, finish = request_counters(read_metrics())
+                samples.append({"remaining_seconds": max(0, stop_at - time.monotonic()),
+                                "requests_decoding": first - finish, "requests_completed_since_start": finish - completed})
+                if interrupted or time.monotonic() >= stop_at:
+                    break
+            status.update(requests_decoding_at_stop=samples[-1]["requests_decoding"], samples=samples,
+                          min_requests_decoding=min(decoding, *(s["requests_decoding"] for s in samples)),
+                          requests_completed_during_window=samples[-1]["requests_completed_since_start"],
+                          window_interrupted=interrupted)
         finally:
             _profile_endpoint(api_base, "stop_profile", "EMPTY")
             status["stopped"] = True
-        status["full_batch_throughout"] = status["requests_decoding_at_stop"] >= workers
+        status["full_batch_throughout"] = (status["min_requests_decoding"] >= workers
+                                          and status["requests_completed_during_window"] == 0
+                                          and not status["window_interrupted"])
         status["status"] = "complete" if status["full_batch_throughout"] else "batch_not_full_at_stop"
     except Exception as error:
         status.update(status="error", error=str(error))
@@ -138,6 +158,7 @@ def main(argv=None):
     parser.add_argument("--budget-seconds", type=int, default=600)
     parser.add_argument("--iterations", type=int, help="Defaults to 2 for smoke/profile; high ceiling for benchmark")
     parser.add_argument("--target-f1", type=float, help="Defaults to 1.0 for smoke/profile and 0.85 for benchmark")
+    parser.add_argument("--fixed-budget", action="store_true", help="Benchmark only: run to the time limit regardless of F1")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--workers", type=int, default=1, help="Loop workers = requests in flight (baseline 1)")
     parser.add_argument("--max-tokens", type=int, default=4096, help="Reply cap per request")
@@ -161,6 +182,8 @@ def main(argv=None):
         parser.error("--workers and --max-tokens must be positive")
     if args.budget_seconds < 1 or args.iterations < 1 or not 0 <= args.target_f1 <= 1:
         parser.error("Budget/iterations must be positive; target F1 must lie in [0, 1]")
+    if args.fixed_budget and args.mode != "benchmark":
+        parser.error("--fixed-budget requires --mode benchmark")
     full_batch_profile = args.mode == "profile" and args.workers > 1
     if full_batch_profile and (args.profile_seconds <= 0 or args.iterations < args.workers):
         parser.error("A batched profile needs --profile-seconds above 0 and --iterations of at least --workers")
@@ -179,8 +202,10 @@ def main(argv=None):
         str(EXAMPLE_DIR / "initial_programs/initial_program.py"),
         str(EXAMPLE_DIR / "evaluators/evaluator_modular.py"),
         "--config", str(config_path), "--iterations", str(args.iterations),
-        "--target-score", str(args.target_f1), "--output", str(output),
+        "--output", str(output),
     ]
+    if not args.fixed_budget:
+        command.extend(["--target-score", str(args.target_f1)])
     print(shlex.join(command), flush=True)
     if args.print_command:
         print(yaml.safe_dump(resolved_config(args), sort_keys=False))
@@ -206,7 +231,7 @@ def main(argv=None):
     # Candidate execution invokes python/python3 through PATH. Keep it in the
     # launcher's environment even when run.py was called by an absolute venv path.
     environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
-    for key in ("HPML_TRACE_DIR", "HPML_VLLM_PROFILE", "HPML_VLLM_PROFILE_SECONDS"):
+    for key in ("HPML_TRACE_DIR", "HPML_VLLM_PROFILE", "HPML_VLLM_PROFILE_SECONDS", "HPML_HELDOUT_DATA"):
         environment.pop(key, None)
     trace_directory = output / "traces"
     # Loop spans (one file append per span) and nvidia-smi//metrics sampling are
@@ -218,7 +243,7 @@ def main(argv=None):
     if args.mode == "profile" and not full_batch_profile:
         environment.update(HPML_VLLM_PROFILE="1", HPML_VLLM_PROFILE_SECONDS=str(args.profile_seconds))
     metadata = {
-        "mode": args.mode, "seed": args.seed, "target_dev_f1": args.target_f1,
+        "mode": args.mode, "seed": args.seed, "target_dev_f1": None if args.fixed_budget else args.target_f1,
         "budget_seconds": args.budget_seconds, "iterations_ceiling": args.iterations,
         "command": command, "warmup_outside_budget": True,
         "model": args.model, "api_base": args.api_base, "workers": args.workers,

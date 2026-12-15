@@ -30,6 +30,7 @@ import json
 import random
 import re
 import statistics
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +66,26 @@ def load_request_tokens(paths):
                 if event.get("name") == "llm_request" and details.get("prompt_tokens") is not None:
                     lengths.append((details["prompt_tokens"], details.get("completion_tokens") or 0))
     return lengths
+
+
+def load_replay(path):
+    """Load the compact prompt/length export from the original local checkpoints."""
+    bundle = json.loads(Path(path).read_text())
+    prompts, lengths = bundle["prompts"], bundle["lengths"]
+    if (not prompts or not lengths or any(len(p) != 2 or not all(isinstance(v, str) and v for v in p)
+                                          for p in prompts)
+            or any(len(pair) != 2 or not all(type(v) is int and v >= 0 for v in pair) for pair in lengths)):
+        raise ValueError("Replay file must contain nonempty system/user prompts and recorded token lengths")
+    if len({tuple(p) for p in prompts}) != len(prompts):
+        raise ValueError("Replay file contains duplicate prompts")
+    return prompts, lengths
+
+
+def gpu_sample(index):
+    sample = subprocess.check_output(
+        ["nvidia-smi", "-i", str(index), "--query-gpu=memory.used,memory.total,utilization.gpu",
+         "--format=csv,noheader,nounits"], text=True, timeout=5)
+    return tuple(float(value) for value in sample.strip().split(","))
 
 
 def kv_tokens_from_log(paths):
@@ -116,7 +137,7 @@ def cpu_times():
 
 
 async def read_metrics(client, args):
-    response = await client.get(args.api_base[: -len("/v1")] + "/metrics")
+    response = await client.get(args.api_base[: -len("/v1")] + "/metrics", timeout=10)
     response.raise_for_status()
     return response.text
 
@@ -150,7 +171,7 @@ async def run_trial(client, args, prompts, size, request_numbers):
     first = parse_metrics(await read_metrics(client, args))
     start = time.monotonic()
     tasks = [asyncio.create_task(worker()) for _ in range(size)]
-    window, samples, waiting_since, reason = None, [], None, None
+    window, samples, gpu_samples, waiting_since, reason = None, [], [], None, None
     try:
         while True:
             try:
@@ -169,6 +190,8 @@ async def run_trial(client, args, prompts, size, request_numbers):
                     window = (now, metrics, cpu_times())
             else:
                 samples.append(metrics)
+                if args.gpu is not None:
+                    gpu_samples.append(await asyncio.to_thread(gpu_sample, args.gpu))
                 if metrics.get("requests_waiting", 0) > 0:
                     waiting_since = waiting_since or now
                     if now - waiting_since >= args.queue_seconds:
@@ -185,6 +208,7 @@ async def run_trial(client, args, prompts, size, request_numbers):
 
     result = {
         "size": size, "stopped_early": reason, "error": errors[0] if errors else None,
+        "failed_requests": len(errors),
         "preemptions": metrics.get("preemptions_total", 0) - first.get("preemptions_total", 0),
         "seconds_measured": 0.0,
     }
@@ -202,6 +226,9 @@ async def run_trial(client, args, prompts, size, request_numbers):
 
     done = [entry for entry in finished if entry[0] >= began]
     latencies = sorted(entry[1] for entry in done)
+    def percentile(percent, minimum):
+        return latencies[int(percent * (len(latencies) - 1))] if len(latencies) >= minimum else None
+
     gap = server_mean("inter_token")
     tokens_per_s = change("generation_tokens_total") / seconds
     cpu_after = cpu_times()
@@ -213,16 +240,23 @@ async def run_trial(client, args, prompts, size, request_numbers):
         "prompt_tokens_per_s": change("prompt_tokens_total") / seconds,
         "mean_request_seconds": statistics.fmean(latencies) if latencies else None,
         "p90_request_seconds": latencies[int(0.9 * (len(latencies) - 1))] if latencies else None,
+        "p50_request_seconds": statistics.median(latencies) if latencies else None,
+        "p95_request_seconds": percentile(0.95, 20),
+        "p99_request_seconds": percentile(0.99, 100),
         "mean_reply_tokens": statistics.fmean(entry[2] for entry in done) if done else None,
         "server_queue_seconds": server_mean("queue"),
         "server_prefill_seconds": server_mean("prefill"),
         "server_decode_seconds": server_mean("decode"),
+        "mean_ttft_seconds": server_mean("ttft"),
         "inter_token_ms": 1000 * gap if gap is not None else None,
         # Tokens produced per pass through the model: the arithmetic done per read of the weights.
         "output_tokens_per_step": tokens_per_s * gap if gap is not None else None,
         "mean_requests_running": statistics.fmean(s.get("requests_running", 0) for s in samples) if samples else None,
         "peak_requests_waiting": max((s.get("requests_waiting", 0) for s in samples), default=None),
-        "peak_kv_cache_usage": max((s.get("kv_cache_usage", 0) for s in samples), default=None),
+        "peak_kv_cache_usage": max((s["kv_cache_usage"] for s in samples if "kv_cache_usage" in s), default=None),
+        "peak_gpu_memory_mib": max((used for used, _, _ in gpu_samples), default=None),
+        "peak_gpu_memory_fraction": max((used / total for used, total, _ in gpu_samples), default=None),
+        "mean_gpu_utilization_percent": statistics.fmean(s[2] for s in gpu_samples) if gpu_samples else None,
         "cpu_busy_fraction": ((cpu_after[0] - cpu_before[0]) / max(1, cpu_after[1] - cpu_before[1])
                               if cpu_before and cpu_after else None),
     })
@@ -292,6 +326,11 @@ async def sweep(args, prompts, lengths, output):
             raise SystemExit("Could not read the KV cache size from /metrics; pass --kv-tokens")
         fit = estimate(kv_tokens, lengths, args.max_tokens)
         sizes = sorted(set(args.sizes or default_sizes(fit)))
+        if args.max_seqs:
+            # Use the live average-length capacity as a probe ceiling. The
+            # watchdog still aborts earlier if actual replies exhaust memory.
+            ceiling = min(args.max_seqs, max(sizes), max(1, fit["fits_at_mean_length"]))
+            sizes = sorted({size for size in sizes if size <= ceiling} | {ceiling})
         await wait_until_idle(client, args, limit=0)
         # Same fixed warm-up as run.py, outside every trial.
         (await client.post(args.api_base + "/chat/completions", json={
@@ -300,7 +339,7 @@ async def sweep(args, prompts, lengths, output):
         })).raise_for_status()
         report = {
             "started_at_utc": datetime.now(timezone.utc).isoformat(), "model": args.model,
-            "settings": {key: value for key, value in vars(args).items() if key not in ("runs", "output")},
+            "settings": {key: value for key, value in vars(args).items() if key not in ("runs", "output", "replay")},
             "prompts_replayed": len(prompts), "sizes": sizes, "fit_estimate": fit, "trials": [],
         }
         print(json.dumps(fit, indent=2), f"\nSizes to test: {sizes}", flush=True)
@@ -320,7 +359,7 @@ async def sweep(args, prompts, lengths, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runs", nargs="+", type=Path,
+    parser.add_argument("runs", nargs="*", type=Path,
                         help="Finished run or suite folders: their checkpoints give the prompts, their traces the lengths")
     parser.add_argument("--api-base", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--model", help="Defaults to the model the server reports")
@@ -341,6 +380,10 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42, help="Fixes the prompt order and each request's sampling seed")
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--kv-tokens", type=int, help="KV cache size in tokens, if it cannot be read automatically")
+    parser.add_argument("--replay", type=Path, help="Prompt/length bundle exported with --export-replay")
+    parser.add_argument("--export-replay", type=Path, help="Export prompts and lengths to JSON without contacting vLLM")
+    parser.add_argument("--max-seqs", type=int, help="Limit replay probes using the launch cap and estimated live KV capacity")
+    parser.add_argument("--gpu", type=int, help="Enable nvidia-smi sampling of this GPU during replay")
     parser.add_argument("--estimate-only", action="store_true", help="Print the KV cache estimate; contacts nothing")
     parser.add_argument("--output", type=Path, help="Result JSON (default outputs/batch_sweep_<UTC time>.json)")
     args = parser.parse_args(argv)
@@ -349,7 +392,15 @@ def main(argv=None):
         parser.error("--api-base must end in /v1")
     if args.sizes and min(args.sizes) < 1 or not 0 < args.close_enough <= 1:
         parser.error("Sizes must be positive and --close-enough must lie in (0, 1]")
-    lengths = load_request_tokens(args.runs)
+    if args.max_seqs is not None and args.max_seqs < 1:
+        parser.error("--max-seqs must be positive")
+    if args.replay and (args.runs or args.export_replay):
+        parser.error("Use either original run folders or --replay")
+    if args.replay:
+        prompts, lengths = load_replay(args.replay)
+    else:
+        lengths = load_request_tokens(args.runs)
+        prompts = load_prompts(args.runs) if not args.estimate_only else []
     if not lengths:
         parser.error("No LLM requests found in traces/client-*.jsonl under the given folders")
     if args.estimate_only:
@@ -359,9 +410,14 @@ def main(argv=None):
         fit = estimate(kv_tokens, lengths, args.max_tokens)
         print(json.dumps({**fit, "sizes_a_sweep_would_test": default_sizes(fit)}, indent=2))
         return 0
-    prompts = load_prompts(args.runs)
     if not prompts:
         parser.error("No saved prompts found in checkpoint_*/programs_bulk.json under the given folders")
+    if args.export_replay:
+        args.export_replay.parent.mkdir(parents=True, exist_ok=True)
+        with args.export_replay.open("x") as stream:
+            json.dump({"prompts": prompts, "lengths": lengths}, stream)
+        print(f"Saved {len(prompts)} distinct prompts and {len(lengths)} token-length pairs to {args.export_replay}")
+        return 0
     random.Random(args.seed).shuffle(prompts)
     output = args.output or OPENEVOLVE_DIR / "outputs" / f"batch_sweep_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.json"
     if output.exists():

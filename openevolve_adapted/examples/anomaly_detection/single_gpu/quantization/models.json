@@ -1,0 +1,41 @@
+{
+  "bf16": {
+    "id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+    "revision": "c03e6d358207e414f1eca0bb1891e29f1db0e242",
+    "dtype": "bfloat16",
+    "checkpoint_method": null,
+    "runtime_methods": ["none"]
+  },
+  "fp8": {
+    "id": "RedHatAI/Qwen2.5-Coder-7B-Instruct-FP8-dynamic",
+    "revision": "2888e00e12c144709c77ad9987285ff79ebd2086",
+    "dtype": "bfloat16",
+    "checkpoint_method": "compressed-tensors",
+    "quantization_flag": "compressed-tensors",
+    "runtime_methods": ["compressed-tensors"]
+  },
+  "gptq-int4": {
+    "id": "Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int4",
+    "revision": "3d0e91af138113d0b17d8011adf140d22423d13e",
+    "dtype": "half",
+    "checkpoint_method": "gptq",
+    "bits": 4,
+    "runtime_methods": ["gptq_marlin", "gptq"]
+  },
+  "gptq-int8": {
+    "id": "Qwen/Qwen2.5-Coder-7B-Instruct-GPTQ-Int8",
+    "revision": "bcd6406cc59774942c7af2be22da9aa458717947",
+    "dtype": "half",
+    "checkpoint_method": "gptq",
+    "bits": 8,
+    "runtime_methods": ["gptq_marlin", "gptq"]
+  },
+  "awq": {
+    "id": "Qwen/Qwen2.5-Coder-7B-Instruct-AWQ",
+    "revision": "8e8ed243bbe6f9a5aff549a0924562fc719b2b8a",
+    "dtype": "half",
+    "checkpoint_method": "awq",
+    "bits": 4,
+    "runtime_methods": ["awq_marlin", "awq"]
+  }
+}

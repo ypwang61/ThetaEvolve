@@ -175,7 +175,9 @@ def build_run(seed_dir, configuration, suite_name, target_f1=None, server_startu
     llm, programs, gpu = trace.get("llm") or {}, trace.get("programs") or {}, trace.get("gpu") or {}
     limit = trace.get("hardware_limit") or {}
     curve = trace.get("best_f1_curve") or []
-    to_target = next((p["elapsed_seconds"] for p in curve if target_f1 is not None and p["best_f1"] >= target_f1), None)
+    to_target = next((p["elapsed_seconds"] for p in sorted(curve, key=lambda p: p["elapsed_seconds"])
+                      if target_f1 is not None and p["elapsed_seconds"] <= (budget or float("inf"))
+                      and p["best_f1"] >= target_f1), None)
     generation, grading = share(GENERATION), share(GRADING)
     peak = gpu.get("peak_memory_used_mib")
 
@@ -187,6 +189,7 @@ def build_run(seed_dir, configuration, suite_name, target_f1=None, server_startu
         "summary/heldout_f1": heldout.get("f1"), "summary/heldout_precision": heldout.get("precision"),
         "summary/heldout_recall": heldout.get("recall"),
         "summary/reached_target": to_target is not None if target_f1 is not None else None,
+        "summary/target_status": ("hit" if to_target is not None else "miss") if curve and target_f1 is not None else "unknown",
         "summary/seconds_to_target_f1": to_target,
         "summary/output_tokens_per_second": llm.get("output_tokens_per_second_while_generating"),
         "summary/output_tokens_per_second_of_run": llm.get("output_tokens_per_second_of_wall"),
@@ -242,6 +245,21 @@ def build_run(seed_dir, configuration, suite_name, target_f1=None, server_startu
         history.append({key: value for key, value in entry.items() if value is not None})
     history.sort(key=lambda row: row["elapsed_seconds"])
 
+    manifest = _load(seed_dir.parent / "quantization.json") or {}
+    config["run_type"] = "timed_run"
+    config["model_revision"] = config["server"]["model_revision"]
+    config["quantization"] = (server_startup or {}).get("runtime_method", config["server"]["quantization"] or "none")
+    config["heldout_sha256"] = ((_load(seed_dir / "heldout.json") or summary_file.get("heldout")) or {}).get("data_sha256")
+    if manifest:
+        config["checkpoint_sha256"] = manifest.get("checkpoint_sha256")
+        summary.update({key: value for key, value in {
+            "summary/model_weight_gib": (server_startup or {}).get("model_weight_gib"),
+            "summary/kv_cache_tokens": (server_startup or {}).get("kv_cache_tokens"),
+            "summary/output_tokens_per_second_of_budget": (llm["completion_tokens"] / budget
+                                                           if budget and "completion_tokens" in llm else None),
+            "summary/valid_candidates_per_minute_of_budget": (programs["valid"] * 60 / budget
+                                                               if budget and "valid" in programs else None),
+        }.items() if value is not None})
     return {
         "name": f"{configuration}-seed{seed}", "id": re.sub(r"[^A-Za-z0-9_-]", "-", f"{suite_name}-seed{seed}"),
         "group": configuration, "job_type": "timed_run", "config": config, "summary": summary, "history": history,
@@ -262,16 +280,23 @@ def build_kernel_profile(suite_dir, configuration, suite_name):
         "diagnostic/kernel_launches_per_second": kernel.get("kernel_launches_per_second"),
     }
     summary.update({f"diagnostic/kernel_share/{name}": value for name, value in families.items()})
+    directory = Path(suite_dir) / "diagnostic_profile/gpu_kernel_trace"
+    launch = server_config(_load(directory / "server_launch.json"))
+    effective = _load(Path(suite_dir) / "profile_server.startup.json") or {}
     return {
         "name": f"{configuration}-kernel-profile", "group": configuration, "job_type": "kernel_profile",
         "id": re.sub(r"[^A-Za-z0-9_-]", "-", f"{suite_name}-kernel-profile"),
         "config": {"configuration": configuration, "suite": suite_name,
+                   "run_type": "kernel_profile", "server": launch,
+                   "model_revision": launch["model_revision"],
+                   "quantization": effective.get("runtime_method", launch["quantization"]),
                    "note": "Profiler on, not timed. Do not compare its speed with timed runs.",
                    "recording": kernel.get("recording"),
                    "top_kernels": [{"kernel": k.get("name"), "share_of_kernel_time": k.get("share")}
                                    for k in kernel.get("top_kernels") or []]},
         "summary": {key: value for key, value in summary.items() if value is not None}, "history": [],
         "best_program": None,
+        "trace_paths": sorted(directory.glob("*.pt.trace.json*")),
     }
 
 
@@ -279,12 +304,14 @@ def build_suite(suite_dir, configuration):
     suite_dir = Path(suite_dir)
     cross = _load(suite_dir / "baseline_summary.json") or {}
     runs = [build_run(seed_dir, configuration, suite_dir.name, cross.get("target_search_f1"), cross.get("server_startup"))
-            for seed_dir in sorted(suite_dir.glob("seed_*")) if seed_dir.is_dir()]
+            for seed_dir in sorted(suite_dir.glob("seed_*")) if seed_dir.is_dir()
+            and re.fullmatch(r"seed_\d+", seed_dir.name)]
     profile = build_kernel_profile(suite_dir, configuration, suite_dir.name)
     return runs + ([profile] if profile else [])
 
 
-def upload(payload, project, entity=None, offline=False, directory=None, include_best_program=False):
+def upload(payload, project, entity=None, offline=False, directory=None, include_best_program=False,
+           include_traces=False, analysis_dir=None):
     import wandb
 
     # Post-hoc upload: W&B must not record this machine, this script or the repository.
@@ -297,7 +324,7 @@ def upload(payload, project, entity=None, offline=False, directory=None, include
     run = wandb.init(
         project=project, entity=entity, id=payload["id"], name=payload["name"], group=payload["group"],
         job_type=payload["job_type"], config=payload["config"], mode="offline" if offline else "online",
-        dir=str(directory) if directory else None, settings=settings,
+        dir=str(directory) if directory else None, settings=settings, resume=None if offline else "never",
     )
     run.define_metric("elapsed_seconds")
     for prefix in ("progress", "requests", "gpu", "server", "timeline"):
@@ -309,6 +336,21 @@ def upload(payload, project, entity=None, offline=False, directory=None, include
     if include_best_program and program and Path(program).exists():
         artifact = wandb.Artifact(f"best-program-{payload['id']}", type="detector")
         artifact.add_file(str(program), name="best_program.py")
+        run.log_artifact(artifact)
+    if include_traces and payload.get("trace_paths"):
+        artifact = wandb.Artifact(f"gpu-traces-{payload['id']}", type="profiler-trace")
+        for path in payload["trace_paths"]:
+            artifact.add_file(str(path), name=path.name)
+        run.log_artifact(artifact)
+    if analysis_dir:
+        artifact = wandb.Artifact(f"analysis-{payload['id']}", type="benchmark-analysis")
+        for name in ("per_seed.csv", "aggregate.csv", "matched_aggregate.csv", "sweep.csv",
+                     "kernel_profiles.csv", "analysis_status.json"):
+            path = analysis_dir / name
+            if path.is_file():
+                artifact.add_file(str(path), name=name)
+        if (analysis_dir / "figures").is_dir():
+            artifact.add_dir(str(analysis_dir / "figures"), name="figures")
         run.log_artifact(artifact)
     run.finish()
 
@@ -335,17 +377,26 @@ def main(argv=None):
     parser.add_argument("--dir", type=Path, help="Where W&B keeps its local files (default: <suite>/..)")
     parser.add_argument("--dry-run", action="store_true", help="Print what would be sent; W&B is not imported")
     parser.add_argument("--include-best-program", action="store_true", help="Also upload each seed's best detector")
+    parser.add_argument("--include-traces", action="store_true", help="Attach raw GPU profiler traces")
+    parser.add_argument("--analysis-dir", type=Path, help="Attach generated comparison tables/figures to the first run")
+    parser.add_argument("--run-id", help="Only publish the listed run ID after inspecting a partial upload")
     args = parser.parse_args(argv)
     payloads = build_suite(args.suite, args.configuration)
+    if args.run_id:
+        payloads = [payload for payload in payloads if payload["id"] == args.run_id]
+    if args.analysis_dir and not (args.analysis_dir / "aggregate.csv").is_file():
+        parser.error("--analysis-dir must point to a completed offline analysis")
     if not payloads:
         print(f"No seed_* runs found in {args.suite}", file=sys.stderr)
         return 1
     if args.dry_run:
         print("\n\n".join(describe(payload) for payload in payloads))
         return 0
-    for payload in payloads:
-        upload(payload, args.project, args.entity, args.offline, args.dir or args.suite.resolve().parent,
-               args.include_best_program)
+    directory = args.dir or args.suite.resolve().parent
+    directory.mkdir(parents=True, exist_ok=True)
+    for index, payload in enumerate(payloads):
+        upload(payload, args.project, args.entity, args.offline, directory, args.include_best_program,
+               args.include_traces, args.analysis_dir if index == 0 else None)
         print(f"{'Wrote' if args.offline else 'Uploaded'} {payload['name']}")
     return 0
 

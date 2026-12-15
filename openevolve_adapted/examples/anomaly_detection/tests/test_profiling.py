@@ -117,7 +117,7 @@ class ProfilingTests(unittest.TestCase):
 
         self.assertEqual(requests_decoding(page(6, 2)), 3)
         # Warm-up finished, then 2 of 4 decoding, then all 4, and still 4 at the end of the window.
-        pages = iter([page(1, 0), page(3, 0), page(5, 0), page(6, 1)])
+        pages = iter([page(1, 0), page(3, 0), page(5, 0), page(5, 0)])
         with tempfile.TemporaryDirectory() as directory:
             status_path = Path(directory) / "traces/gpu_profile_status.json"
             with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:
@@ -127,6 +127,11 @@ class ProfilingTests(unittest.TestCase):
             status = json.loads(status_path.read_text())
             self.assertEqual((status["status"], status["requests_decoding_at_start"], status["requests_decoding_at_stop"]),
                              ("complete", 4, 4))
+            replaced = iter([page(5, 0), page(6, 1)])
+            with patch("openevolve.utils.trace_utils._profile_endpoint"):
+                profile_full_batch("http://localhost:8000/v1", 4, 0.01, status_path, threading.Event(),
+                                   read_metrics=lambda: next(replaced))
+            self.assertFalse(json.loads(status_path.read_text())["full_batch_throughout"])
             # A batch that never fills is reported, and the profiler is never started.
             with patch("openevolve.utils.trace_utils._profile_endpoint") as endpoint:
                 profile_full_batch("http://localhost:8000/v1", 4, 0.01, status_path, threading.Event(),

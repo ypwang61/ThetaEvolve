@@ -1,0 +1,17 @@
+{
+  "workers": 34,
+  "max_num_seqs": 64,
+  "seeds": [42, 43, 44],
+  "budget_seconds": 900,
+  "target_f1": 0.5,
+  "profile_seconds": 5.0,
+  "sweep_sizes": [24, 34, 42, 50, 58, 64],
+  "sweep_warmup_seconds": 60,
+  "sweep_measure_seconds": 180,
+  "replay_prompts": 126,
+  "data_sha256": {
+    "kpi_search.npz": "95e722dd68ab209d146c7037a41b533636b4763974390c3b6cf0520ad591404d",
+    "kpi_search_labels.npz": "c17c06157bf74e806016c37127917c17492a50e72db0d6d86d96496e5be8653a",
+    "kpi_heldout.npz": "9b3bb60156b28f2f07ae55475ccf777c7ebae29da068a18c4859ef8f7d2d6ae9"
+  }
+}
